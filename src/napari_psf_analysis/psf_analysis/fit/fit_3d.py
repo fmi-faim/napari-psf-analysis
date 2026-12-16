@@ -132,3 +132,51 @@ def evaluate_3d_gaussian(
         cyx=cyx,
         cxx=cxx,
     )(x)
+
+
+def cholesky_to_covariance(
+    log_lzz: float,
+    lyz: float,
+    log_lyy: float,
+    lzx: float,
+    lyx: float,
+    log_lxx: float,
+) -> ArrayLike:
+    """Convert six lower-triangular Cholesky parameters to a covariance matrix."""
+    lzz = np.exp(log_lzz)
+    lyy = np.exp(log_lyy)
+    lxx = np.exp(log_lxx)
+    lower = np.array([[lzz, 0, 0], [lyz, lyy, 0], [lzx, lyx, lxx]])
+    return lower @ lower.T
+
+
+def evaluate_3d_gaussian_cholesky(
+    x: ArrayLike,
+    bg: float,
+    amp: float,
+    mu_z: float,
+    mu_y: float,
+    mu_x: float,
+    log_lzz: float,
+    lyz: float,
+    log_lyy: float,
+    lzx: float,
+    lyx: float,
+    log_lxx: float,
+) -> ArrayLike:
+    """Evaluate a 3D Gaussian parameterized by its Cholesky factor."""
+    covariance = cholesky_to_covariance(log_lzz, lyz, log_lyy, lzx, lyx, log_lxx)
+    return evaluate_3d_gaussian(
+        x,
+        bg,
+        amp,
+        mu_z,
+        mu_y,
+        mu_x,
+        covariance[0, 0],
+        covariance[0, 1],
+        covariance[0, 2],
+        covariance[1, 1],
+        covariance[1, 2],
+        covariance[2, 2],
+    )
