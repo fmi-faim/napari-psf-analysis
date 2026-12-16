@@ -1,7 +1,11 @@
 import numpy as np
 from numpy.testing import assert_almost_equal
 
-from napari_psf_analysis.psf_analysis.fit.fit_3d import evaluate_3d_gaussian
+from napari_psf_analysis.psf_analysis.fit.fit_3d import (
+    cholesky_to_covariance,
+    evaluate_3d_gaussian,
+    evaluate_3d_gaussian_cholesky,
+)
 from napari_psf_analysis.psf_analysis.utils import estimate_from_data
 
 
@@ -49,3 +53,30 @@ def test_evaluate_3d_gaussian():
     assert_almost_equal(est_sigmas[0], 1, decimal=1)
     assert_almost_equal(est_sigmas[1], 1, decimal=1)
     assert_almost_equal(est_sigmas[2], 2, decimal=1)
+
+
+def test_evaluate_3d_gaussian_cholesky_matches_covariance_parameterization():
+    coordinates = np.array([[0, 0, 0], [1, 2, 3], [4, 5, 6]], dtype=float)
+    cholesky_parameters = (0.1, 0.2, -0.3, -0.4, 0.1, 0.5)
+    covariance = cholesky_to_covariance(*cholesky_parameters)
+
+    cholesky_values = evaluate_3d_gaussian_cholesky(
+        coordinates, 5, 10, 1, 2, 3, *cholesky_parameters
+    )
+    covariance_values = evaluate_3d_gaussian(
+        coordinates,
+        5,
+        10,
+        1,
+        2,
+        3,
+        covariance[0, 0],
+        covariance[0, 1],
+        covariance[0, 2],
+        covariance[1, 1],
+        covariance[1, 2],
+        covariance[2, 2],
+    )
+
+    assert np.all(np.linalg.eigvalsh(covariance) > 0)
+    np.testing.assert_allclose(cholesky_values, covariance_values)

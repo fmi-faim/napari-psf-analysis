@@ -175,3 +175,47 @@ def test_zyx_fit(zyx_fitter):
     assert params.zyx_cyy_sde > 0
     assert params.zyx_cyx_sde > 0
     assert params.zyx_cxx_sde > 0
+
+
+def test_zyx_fit_correlated_psf_preserves_covariance_output():
+    shape = (25, 25, 25)
+    zz, yy, xx = np.meshgrid(*(np.arange(size) for size in shape), indexing="ij")
+    coordinates = np.stack([zz.ravel(), yy.ravel(), xx.ravel()], axis=-1)
+    expected_covariance = np.array(
+        [[2.25, 0.3, -0.2], [0.3, 1.44, 0.2], [-0.2, 0.2, 3.24]]
+    )
+    center = (8.0, 12.0, 17.0)
+    values = evaluate_3d_gaussian(
+        coordinates,
+        10000,
+        2000,
+        *center,
+        expected_covariance[0, 0],
+        expected_covariance[0, 1],
+        expected_covariance[0, 2],
+        expected_covariance[1, 1],
+        expected_covariance[1, 2],
+        expected_covariance[2, 2],
+    ).reshape(shape)
+    fitter = ZYXFitter(Calibrated3DImage(data=values, spacing=SPACING))
+
+    np.testing.assert_allclose(fitter._estimator.get_centroid(), center, atol=0.02)
+    params = fitter.fit()
+    fitted_covariance = np.array(
+        [
+            [params.zyx_czz, params.zyx_czy, params.zyx_czx],
+            [params.zyx_czy, params.zyx_cyy, params.zyx_cyx],
+            [params.zyx_czx, params.zyx_cyx, params.zyx_cxx],
+        ]
+    )
+
+    np.testing.assert_allclose(fitted_covariance, expected_covariance, atol=0.03)
+    assert np.all(np.linalg.eigvalsh(fitted_covariance) > 0)
+
+
+def test_zyx_fit_requires_signal_above_background():
+    image = Calibrated3DImage(data=np.full((3, 3, 3), 100), spacing=SPACING)
+    fitter = ZYXFitter(image)
+
+    with pytest.raises(ValueError, match="without signal above background"):
+        fitter.fit()

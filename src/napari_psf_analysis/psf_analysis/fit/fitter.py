@@ -10,7 +10,10 @@ from napari_psf_analysis.psf_analysis.fit.estimator import (
 )
 from napari_psf_analysis.psf_analysis.fit.fit_1d import evaluate_1d_gaussian
 from napari_psf_analysis.psf_analysis.fit.fit_2d import evaluate_2d_gaussian
-from napari_psf_analysis.psf_analysis.fit.fit_3d import evaluate_3d_gaussian
+from napari_psf_analysis.psf_analysis.fit.fit_3d import (
+    cholesky_to_covariance,
+    evaluate_3d_gaussian_cholesky,
+)
 from napari_psf_analysis.psf_analysis.image import (
     Calibrated1DImage,
     Calibrated2DImage,
@@ -175,28 +178,92 @@ class ZYXFitter:
     def _fit_gaussian(self) -> Tuple[ArrayLike, ArrayLike]:
         from scipy.optimize import curve_fit
 
+        minimum_sigma = min(self.image.spacing) * 1e-3
+        maximum_sigma = (
+            max(
+                max(
+                    (size - 1) * spacing
+                    for size, spacing in zip(self.image.data.shape, self.image.spacing)
+                ),
+                min(self.image.spacing),
+            )
+            * 10
+        )
+        initial_sigmas = np.maximum(self._estimator.get_sigmas(), minimum_sigma)
+
         return curve_fit(
-            evaluate_3d_gaussian,
+            evaluate_3d_gaussian_cholesky,
             xdata=self._estimator.sample.get_ravelled_coordinates(),
             ydata=self._estimator.sample.image.data.ravel(),
             p0=[
                 self._estimator.get_background(),
                 self._estimator.get_amplitude(),
                 *self._estimator.get_centroid(),
-                self._estimator.get_sigmas()[0] ** 2,
+                np.log(initial_sigmas[0]),
+                0,
+                np.log(initial_sigmas[1]),
                 0,
                 0,
-                self._estimator.get_sigmas()[1] ** 2,
-                0,
-                self._estimator.get_sigmas()[2] ** 2,
+                np.log(initial_sigmas[2]),
             ],
+            bounds=(
+                [-np.inf] * 5
+                + [
+                    np.log(minimum_sigma),
+                    -maximum_sigma,
+                    np.log(minimum_sigma),
+                    -maximum_sigma,
+                    -maximum_sigma,
+                    np.log(minimum_sigma),
+                ],
+                [np.inf] * 5
+                + [
+                    np.log(maximum_sigma),
+                    maximum_sigma,
+                    np.log(maximum_sigma),
+                    maximum_sigma,
+                    maximum_sigma,
+                    np.log(maximum_sigma),
+                ],
+            ),
+            x_scale="jac",
         )
 
     def fit(self) -> ZYXFitRecord:
         optimal_parameters, covariance = self._fit_gaussian()
 
-        principal_components = self._get_principal_components(optimal_parameters)
-        error = np.abs(np.sqrt(np.diag(covariance)))
+        covariance_matrix = cholesky_to_covariance(*optimal_parameters[5:])
+        covariance_entries = (
+            covariance_matrix[0, 0],
+            covariance_matrix[0, 1],
+            covariance_matrix[0, 2],
+            covariance_matrix[1, 1],
+            covariance_matrix[1, 2],
+            covariance_matrix[2, 2],
+        )
+        principal_components = self._get_principal_components(covariance_matrix)
+
+        log_lzz, lyz, log_lyy, lzx, lyx, log_lxx = optimal_parameters[5:]
+        lzz, lyy, lxx = np.exp([log_lzz, log_lyy, log_lxx])
+        covariance_jacobian = np.array(
+            [
+                [2 * lzz**2, 0, 0, 0, 0, 0],
+                [lyz * lzz, lzz, 0, 0, 0, 0],
+                [lzx * lzz, 0, 0, lzz, 0, 0],
+                [0, 2 * lyz, 2 * lyy**2, 0, 0, 0],
+                [0, lzx, lyx * lyy, lyz, lyy, 0],
+                [0, 0, 0, 2 * lzx, 2 * lyx, 2 * lxx**2],
+            ]
+        )
+        covariance_entry_errors = np.sqrt(
+            np.diag(covariance_jacobian @ covariance[5:, 5:] @ covariance_jacobian.T)
+        )
+        error = np.concatenate(
+            (
+                np.sqrt(np.diag(covariance)[:5]),
+                covariance_entry_errors,
+            )
+        )
 
         return ZYXFitRecord(
             zyx_bg=optimal_parameters[0],
@@ -204,15 +271,15 @@ class ZYXFitter:
             zyx_z_mu=optimal_parameters[2],
             zyx_y_mu=optimal_parameters[3],
             zyx_x_mu=optimal_parameters[4],
-            zyx_czz=optimal_parameters[5],
-            zyx_czy=optimal_parameters[6],
-            zyx_czx=optimal_parameters[7],
-            zyx_cyy=optimal_parameters[8],
-            zyx_cyx=optimal_parameters[9],
-            zyx_cxx=optimal_parameters[10],
-            zyx_z_fwhm=fwhm(np.abs(np.sqrt(optimal_parameters[5]))),
-            zyx_y_fwhm=fwhm(np.abs(np.sqrt(optimal_parameters[8]))),
-            zyx_x_fwhm=fwhm(np.abs(np.sqrt(optimal_parameters[10]))),
+            zyx_czz=covariance_entries[0],
+            zyx_czy=covariance_entries[1],
+            zyx_czx=covariance_entries[2],
+            zyx_cyy=covariance_entries[3],
+            zyx_cyx=covariance_entries[4],
+            zyx_cxx=covariance_entries[5],
+            zyx_z_fwhm=fwhm(np.sqrt(covariance_matrix[0, 0])),
+            zyx_y_fwhm=fwhm(np.sqrt(covariance_matrix[1, 1])),
+            zyx_x_fwhm=fwhm(np.sqrt(covariance_matrix[2, 2])),
             zyx_pc1_fwhm=fwhm(principal_components[0]),
             zyx_pc2_fwhm=fwhm(principal_components[1]),
             zyx_pc3_fwhm=fwhm(principal_components[2]),
@@ -230,14 +297,7 @@ class ZYXFitter:
         )
 
     def _get_principal_components(
-        self, optimal_params: ArrayLike
+        self, covariance_matrix: ArrayLike
     ) -> Tuple[float, float, float]:
-        zyx_cov_matrix = np.array(
-            [
-                [optimal_params[5], optimal_params[6], optimal_params[7]],
-                [optimal_params[6], optimal_params[8], optimal_params[9]],
-                [optimal_params[7], optimal_params[9], optimal_params[10]],
-            ]
-        )
-        pc = np.sort(np.abs(np.sqrt(np.linalg.eigvals(zyx_cov_matrix))))[::-1]
+        pc = np.sqrt(np.linalg.eigvalsh(covariance_matrix)[::-1])
         return tuple(pc)
